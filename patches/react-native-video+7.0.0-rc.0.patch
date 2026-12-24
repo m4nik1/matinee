@@ -1,0 +1,22 @@
+diff --git a/node_modules/react-native-video/ios/core/Utils/HLSManifestParser.swift b/node_modules/react-native-video/ios/core/Utils/HLSManifestParser.swift
+index 5031caa..09f7265 100644
+--- a/node_modules/react-native-video/ios/core/Utils/HLSManifestParser.swift
++++ b/node_modules/react-native-video/ios/core/Utils/HLSManifestParser.swift
+@@ -40,7 +40,7 @@ class HLSManifestParser {
+     }
+ 
+     if !trimmedLine.hasPrefix("http://") && !trimmedLine.hasPrefix("https://") {
+-      let absoluteURL = baseURL.appendingPathComponent(trimmedLine)
++      let absoluteURL = URL(string: trimmedLine, relativeTo: baseURL)?.absoluteURL ?? baseURL.appendingPathComponent(trimmedLine)
+       return absoluteURL.absoluteString
+     }
+ 
+@@ -70,7 +70,7 @@ class HLSManifestParser {
+         let uri = nsLine.substring(with: uriRange)
+ 
+         if !uri.hasPrefix("http://") && !uri.hasPrefix("https://") {
+-          let absoluteURL = baseURL.appendingPathComponent(uri)
++          let absoluteURL = URL(string: uri, relativeTo: baseURL)?.absoluteURL ?? baseURL.appendingPathComponent(uri)
+           let fullRange = match.range(at: 0)
+           let replacement = "URI=\"\(absoluteURL.absoluteString)\""
+           modifiedLine = (modifiedLine as NSString).replacingCharacters(

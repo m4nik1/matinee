@@ -1,0 +1,11 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["devicecodecs"],
+  "ios": { "iosModuleName": "DeviceCodecs" },
+  "android": { "androidNamespace": ["devicecodecs"], "androidCxxLibName": "DeviceCodecs" },
+  "autolinking": {
+    "DeviceCodecs": { "ios": { "language": "swift", "implementationClassName": "HybridDeviceCodecs" } }
+  },
+  "ignorePaths": ["**/node_modules"],
+  "gitAttributesGeneratedFlag": false
+}

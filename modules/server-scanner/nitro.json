@@ -1,0 +1,11 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["serverscanner"],
+  "ios": { "iosModuleName": "ServerScanner" },
+  "android": { "androidNamespace": ["serverscanner"], "androidCxxLibName": "ServerScanner" },
+  "autolinking": {
+    "ServerScanner": { "ios": { "language": "swift", "implementationClassName": "HybridServerScanner" } }
+  },
+  "ignorePaths": ["**/node_modules"],
+  "gitAttributesGeneratedFlag": false
+}
