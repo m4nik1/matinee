@@ -28,15 +28,14 @@ final class HybridServerScanner: HybridServerScannerSpec {
   }
 
   private static func askByDiscovery(_ hosts: [String], _ found: FoundServers) async {
-    let addresses = await withCheckedContinuation { continuation in
-      DispatchQueue.global(qos: .userInitiated).async {
-        continuation.resume(returning: Discovery.ask(hosts))
-      }
-    }
     let session = makeSession(timeout: 4)
     defer { session.finishTasksAndInvalidate() }
     // The advertised address can be unreachable from here, so only report the ones that answer.
-    for address in addresses { await check(address, session, found) }
+    await withTaskGroup(of: Void.self) { group in
+      for await address in Discovery.replies(from: hosts) {
+        group.addTask { await check(address, session, found) }
+      }
+    }
   }
 
   private static func makeSession(timeout: TimeInterval) -> URLSession {
@@ -78,40 +77,55 @@ private actor FoundServers {
 private enum Discovery {
   private struct Reply: Decodable { let Address: String }
 
-  static func ask(_ hosts: [String]) -> [String] {
-    let descriptor = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-    guard descriptor >= 0 else { return [] }
-    defer { close(descriptor) }
-    var wait = timeval(tv_sec: 0, tv_usec: 200_000)
-    setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+  /// Yields each advertised address the moment its reply arrives.
+  static func replies(from hosts: [String]) -> AsyncStream<String> {
+    AsyncStream { continuation in
+      DispatchQueue.global(qos: .userInitiated).async {
+        defer { continuation.finish() }
+        let descriptor = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard descriptor >= 0 else { return }
+        defer { close(descriptor) }
 
-    let question = Array("Who is JellyfinServer?".utf8)
-    var addresses: [String] = []
-    // Asked twice: UDP can be lost, and the first round goes missing while iOS asks for permission.
-    for _ in 0..<2 {
-      for host in hosts {
-        var target = sockaddr_in()
-        target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        target.sin_family = sa_family_t(AF_INET)
-        target.sin_port = in_port_t(7359).bigEndian
-        inet_pton(AF_INET, host, &target.sin_addr)
-        withUnsafePointer(to: &target) { pointer in
-          pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            _ = sendto(descriptor, question, question.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        let question = Array("Who is JellyfinServer?".utf8)
+        var buffer = [UInt8](repeating: 0, count: 2048)
+        var addresses = Set<String>()
+
+        func listen(_ milliseconds: Int32) {
+          var waiting = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+          guard poll(&waiting, 1, milliseconds) > 0 else { return }
+          while true {
+            let count = recv(descriptor, &buffer, buffer.count, MSG_DONTWAIT)
+            guard count > 0 else { break }
+            guard let reply = try? JSONDecoder().decode(Reply.self, from: Data(buffer[0..<count])) else { continue }
+            let address = reply.Address.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if addresses.insert(address).inserted { continuation.yield(address) }
           }
         }
-        usleep(1_000)
-      }
-      let deadline = Date().addingTimeInterval(1.5)
-      var buffer = [UInt8](repeating: 0, count: 2048)
-      while Date() < deadline {
-        let count = recv(descriptor, &buffer, buffer.count, 0)
-        guard count > 0, let reply = try? JSONDecoder().decode(Reply.self, from: Data(buffer[0..<count])) else { continue }
-        let address = reply.Address.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !addresses.contains(address) { addresses.append(address) }
+
+        // Asked twice: UDP can be lost, and the first round goes missing while iOS asks for permission.
+        for _ in 0..<2 {
+          for host in hosts {
+            var target = sockaddr_in()
+            target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            target.sin_family = sa_family_t(AF_INET)
+            target.sin_port = in_port_t(7359).bigEndian
+            inet_pton(AF_INET, host, &target.sin_addr)
+            withUnsafePointer(to: &target) { pointer in
+              pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                _ = sendto(descriptor, question, question.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+              }
+            }
+            listen(1)
+          }
+          let deadline = Date().addingTimeInterval(1.5)
+          while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            listen(min(100, max(1, Int32(remaining * 1000))))
+          }
+        }
       }
     }
-    return addresses
   }
 }
 

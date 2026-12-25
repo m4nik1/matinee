@@ -4,11 +4,12 @@ import * as ScreenOrientation from 'expo-screen-orientation';
 import { SymbolView } from 'expo-symbols';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
-import { VideoView, useEvent, useVideoPlayer, type VideoViewRef } from 'react-native-video';
+import { VideoPlayer, VideoView, useEvent, useVideoPlayer, type VideoViewRef } from 'react-native-video';
 
 import { Button } from '@/components/Status';
 import { Text } from '@/components/Text';
 import type { Api } from '@/lib/api';
+import { refreshAfterPlayback } from '@/lib/cache';
 import { episodeCode, heading, progress, seconds } from '@/lib/format';
 import { still } from '@/lib/images';
 import { externalSubtitles, negotiate, report, sameTrack, subtitleLabel, textSubtitles, type Playback, type PlaybackOptions } from '@/lib/playback';
@@ -20,6 +21,8 @@ import { colors } from '@/theme';
 const REPORT_EVERY = 10;
 /** How long after loading iOS may still change the subtitles by itself. */
 const SETTLE_MS = 4_000;
+/** Start preparing the next episode once this many seconds remain. */
+const PRELOAD_WINDOW = 60;
 
 /** One title, ready to be handed to the player. */
 interface Showing {
@@ -28,6 +31,17 @@ interface Showing {
   options: PlaybackOptions;
   startAt: number;
 }
+
+/** Preloaded next episode. Holds a paused player only for DirectPlay so HLS never starts encoding early. */
+interface Ahead {
+  key: string;
+  ready: Promise<{ showing: Showing; player: VideoPlayer | null } | 'none' | null>;
+  player: VideoPlayer | null;
+  cancelled: boolean;
+}
+
+const preloadKey = ({ item, options }: Pick<Showing, 'item' | 'options'>) =>
+  `${item.Id}|${options.maxBitrate ?? ''}|${options.audioIndex ?? ''}|${options.subtitleIndex ?? ''}`;
 
 async function prepare(api: Api, item: Item, options: PlaybackOptions, from?: number): Promise<Showing> {
   const playback = await negotiate(api, item.Id, options);
@@ -132,6 +146,21 @@ function Theater({ first, onProblem }: { first: Showing; onProblem: (message: st
   const fullscreenRef = useRef(false);
   const closingRef = useRef<(() => void) | null>(null);
   const settledAtRef = useRef(0);
+  const aheadRef = useRef<Ahead | null>(null);
+
+  const releaseAhead = (ahead: Ahead | null) => {
+    if (!ahead) return;
+    ahead.cancelled = true;
+    const warm = ahead.player;
+    ahead.player = null;
+    warm?.release();
+  };
+
+  const clearAhead = () => {
+    const current = aheadRef.current;
+    aheadRef.current = null;
+    releaseAhead(current);
+  };
 
   // Fixed for the life of the player: useVideoPlayer builds a new one whenever this changes.
   const [source] = useState(() => toSource(api, first));
@@ -159,6 +188,7 @@ function Theater({ first, onProblem }: { first: Showing; onProblem: (message: st
   const leave = () => {
     if (leftRef.current) return;
     leftRef.current = true;
+    clearAhead();
     player.pause();
     router.back();
   };
@@ -195,20 +225,76 @@ function Theater({ first, onProblem }: { first: Showing; onProblem: (message: st
     loadedRef.current = false;
     if (!startedRef.current) return;
     startedRef.current = false;
+    const { item, playback } = showingRef.current;
     report
-      .stopped(api, showingRef.current.playback, positionRef.current)
+      .stopped(api, playback, positionRef.current)
       .catch(() => {})
-      .finally(() => client.invalidateQueries());
+      .finally(() => void refreshAfterPlayback(client, api, item));
   };
   const stopRef = useRef(stop);
+  const clearAheadRef = useRef(clearAhead);
   useEffect(() => {
     stopRef.current = stop;
+    clearAheadRef.current = clearAhead;
   });
-  useEffect(() => () => stopRef.current(), []);
+  useEffect(
+    () => () => {
+      leftRef.current = true;
+      clearAheadRef.current();
+      stopRef.current();
+    },
+    [],
+  );
 
   /* ---------- Changing what plays ---------- */
 
+  const startAhead = (current: Showing) => {
+    if (current.item.Type !== 'Episode' || !current.item.SeriesId) return;
+    const key = preloadKey(current);
+    if (aheadRef.current?.key === key) return;
+    clearAhead();
+
+    const ahead: Ahead = { key, player: null, cancelled: false, ready: Promise.resolve(null) };
+    ahead.ready = (async () => {
+      try {
+        const following = await api.episodeAfter(current.item);
+        if (ahead.cancelled || leftRef.current) return null;
+        if (!following) return 'none';
+        const nextItem = await api.item(following.Id);
+        if (ahead.cancelled || leftRef.current) return null;
+        const next = await prepare(
+          api,
+          nextItem,
+          {
+            maxBitrate: current.options.maxBitrate,
+            audioIndex: sameTrack(current.item, nextItem, current.options.audioIndex),
+            subtitleIndex: sameTrack(current.item, nextItem, current.options.subtitleIndex),
+          },
+          0,
+        );
+        if (ahead.cancelled || leftRef.current) return null;
+        let warm: VideoPlayer | null = null;
+        // Only buffer DirectPlay early: opening an HLS stream makes Jellyfin start transcoding
+        // and replace the active encoding for this device.
+        if (next.playback.method === 'DirectPlay') {
+          warm = new VideoPlayer(toSource(api, next));
+          warm.muted = true;
+          if (ahead.cancelled || leftRef.current) {
+            warm.release();
+            return null;
+          }
+          ahead.player = warm;
+        }
+        return { showing: next, player: warm };
+      } catch {
+        return null;
+      }
+    })();
+    aheadRef.current = ahead;
+  };
+
   const show = async (upcoming: Promise<Showing>) => {
+    clearAhead();
     try {
       const next = await upcoming;
       if (leftRef.current) return;
@@ -216,7 +302,9 @@ function Theater({ first, onProblem }: { first: Showing; onProblem: (message: st
       positionRef.current = next.startAt;
       // A failed load also arrives as onError, which handles it.
       await player.replaceSourceAsync(toSource(api, next)).then(
-        () => player.play(),
+        () => {
+          if (!leftRef.current) player.play();
+        },
         () => {},
       );
     } catch (error) {
@@ -226,8 +314,41 @@ function Theater({ first, onProblem }: { first: Showing; onProblem: (message: st
 
   const finished = async () => {
     const { item, options, playback } = showingRef.current;
+    const ahead = aheadRef.current;
+    aheadRef.current = null;
     positionRef.current = seconds(playback.source.RunTimeTicks ?? item.RunTimeTicks);
     stop();
+
+    if (ahead && ahead.key === preloadKey({ item, options })) {
+      const prepared = await ahead.ready;
+      if (leftRef.current) {
+        releaseAhead(ahead);
+        return;
+      }
+      if (prepared === 'none') {
+        releaseAhead(ahead);
+        return exitThen(leave);
+      }
+      if (prepared) {
+        showingRef.current = prepared.showing;
+        positionRef.current = prepared.showing.startAt;
+        const source = prepared.player ? prepared.player.source : toSource(api, prepared.showing);
+        try {
+          // Wait for replaceSourceAsync to finish using ahead.source before releasing the extra player.
+          await player.replaceSourceAsync(source).then(
+            () => {
+              if (!leftRef.current) player.play();
+            },
+            () => {},
+          );
+        } finally {
+          releaseAhead(ahead);
+        }
+        return;
+      }
+    }
+    releaseAhead(ahead);
+
     const following = await api.episodeAfter(item).catch(() => null);
     if (leftRef.current) return;
     if (!following) return exitThen(leave);
@@ -276,11 +397,12 @@ function Theater({ first, onProblem }: { first: Showing; onProblem: (message: st
       playback: { ...playback, subtitleIndex },
       options: { ...options, subtitleIndex },
     };
+    clearAhead();
     tell();
   });
 
   useEvent(player, 'onProgress', ({ currentTime }) => {
-    if (!loadedRef.current) return;
+    if (!loadedRef.current || leftRef.current) return;
     positionRef.current = currentTime;
     if (Date.now() < settledAtRef.current) holdSubtitles();
     if (!startedRef.current) {
@@ -290,6 +412,9 @@ function Theater({ first, onProblem }: { first: Showing; onProblem: (message: st
     } else if (Math.abs(currentTime - lastReportRef.current) >= REPORT_EVERY) {
       tell();
     }
+    const current = showingRef.current;
+    const length = seconds(current.playback.source.RunTimeTicks ?? current.item.RunTimeTicks);
+    if (length > 0 && length - currentTime <= PRELOAD_WINDOW) startAhead(current);
   });
 
   useEvent(player, 'onPlaybackStateChange', ({ isPlaying, isBuffering }) => {
@@ -303,6 +428,7 @@ function Theater({ first, onProblem }: { first: Showing; onProblem: (message: st
 
   useEvent(player, 'onError', (error) => {
     if (leftRef.current) return;
+    clearAhead();
     const { item, options } = showingRef.current;
     stop();
     // One more try with a full conversion before giving up.

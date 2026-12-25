@@ -1,0 +1,81 @@
+diff --git a/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts b/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
+index f40f3db..f2084b0 100644
+--- a/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
++++ b/node_modules/react-native-worklets/src/runLoop/uiRuntime/requestAnimationFrame.ts
+@@ -14,6 +14,21 @@ export function setupRequestAnimationFrame() {
+   let flushedCallbacksEnd = 0;
+ 
+   let queuedFinalizers: (() => void)[] = [];
++  let frameRequested = false;
++  let flushing = false;
++
++  function requestNativeFrame() {
++    if (frameRequested || flushing) {
++      return;
++    }
++    frameRequested = true;
++    try {
++      globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
++    } catch (error) {
++      frameRequested = false;
++      throw error;
++    }
++  }
+ 
+   function executeQueue(timestamp: number) {
+     flushedCallbacks = queuedCallbacks;
+@@ -122,6 +137,7 @@ export function setupRequestAnimationFrame() {
+   ): number {
+     const handle = queuedCallbacksEnd++;
+     queuedCallbacks.push(callback);
++    requestNativeFrame();
+     return handle;
+   }
+ 
+@@ -138,20 +154,27 @@ export function setupRequestAnimationFrame() {
+   }
+ 
+   function nativeFlushQueue(timestamp: number) {
+-    try {
+-      flushQueue(timestamp);
+-    } finally {
+-      /* Schedule next frame */
+-      globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
+-    }
++    frameRequested = false;
++    flushQueue(timestamp);
+   }
+ 
+   function flushQueue(timestamp: number) {
++    const wasFlushing = flushing;
++    flushing = true;
+     globalThis.__frameTimestamp = timestamp;
+     try {
+       executeQueue(timestamp);
+     } finally {
+       globalThis.__frameTimestamp = undefined;
++      flushing = wasFlushing;
++      // Request another frame only when callbacks or finalizers remain queued
++      // (including work queued during the flush or finalizers left after a throw).
++      if (
++        !flushing &&
++        (queuedCallbacks.length > 0 || queuedFinalizers.length > 0)
++      ) {
++        requestNativeFrame();
++      }
+     }
+   }
+ 
+@@ -160,11 +183,9 @@ export function setupRequestAnimationFrame() {
+     cancelAnimationFrame as typeof globalThis.cancelAnimationFrame;
+   globalThis.requestAnimationFrameFinalizer = (callback: () => void) => {
+     queuedFinalizers.push(callback);
++    requestNativeFrame();
+   };
+ 
+-  /* Start the loop */
+-  globalThis.__nativeRequestAnimationFrame(nativeFlushQueue);
+-
+   // TODO: Remove it after support for Reanimated 4.3 is dropped.
+   globalThis.__flushAnimationFrame = (eventTimestamp: number) => {
+     flushQueue(eventTimestamp);
