@@ -34,12 +34,16 @@ interface RequestOptions {
   body?: unknown;
   token?: string;
   timeout?: number;
+  signal?: AbortSignal;
 }
 
 async function request<T>(server: string, path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', query, body, token, timeout = 15_000 } = options;
+  const { method = 'GET', query, body, token, timeout = 15_000, signal } = options;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, timeout);
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', abort, { once: true });
   let response: Response;
   let text: string;
   try {
@@ -58,6 +62,7 @@ async function request<T>(server: string, path: string, options: RequestOptions 
     throw new ApiError(0, 'The server didn’t respond. Check that it’s running and that this iPhone can reach it.');
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
   if (!response.ok) throw new ApiError(response.status, `The server answered with error ${response.status}.`);
   return (text ? JSON.parse(text) : undefined) as T;
@@ -82,18 +87,115 @@ export function candidateUrls(input: string): string[] {
   return [`https://${host}${suffix}`, `http://${host}:8096${suffix}`, `http://${host}${suffix}`];
 }
 
+const NO_SERVER_MESSAGE =
+  'No Jellyfin server answered at that address. Check the address and that you’re on the same network.';
+const PREFERRED_GRACE_MS = 1_000;
+const LOCAL_SUFFIXES = ['.local', '.lan', '.home', '.internal', '.home.arpa'];
+
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const octets = parts.map((part) => (/^(0|[1-9]\d{0,2})$/.test(part) ? Number(part) : NaN));
+  if (octets.some((octet) => Number.isNaN(octet) || octet > 255)) return false;
+  const [a, b] = octets;
+  return (
+    a === 127 ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
+function isLocalHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/\.$/, '');
+  if (!host || host.includes('..')) return false;
+  if (host.includes(':')) {
+    const ipv6 = host.replace(/^\[|\]$/g, '');
+    return ipv6 === '::1' || /^(fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}):/.test(ipv6);
+  }
+  if (host === 'localhost') return true;
+  if (!host.includes('.')) return !/^\d+$/.test(host);
+  if (isPrivateIpv4(host)) return true;
+  return LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
+/** Never downgrade to unencrypted http:// on a public host sooner than the full timeout. */
+function mayCutWaitShort(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:') return true;
+    return isLocalHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export async function findServer(input: string): Promise<ServerInfo> {
-  const attempts = candidateUrls(input).map(async (url): Promise<ServerInfo> => {
-    const info = await request<{ ServerName: string; Version: string; Id: string }>(url, '/System/Info/Public', {
-      timeout: 8_000,
+  const urls = candidateUrls(input);
+  if (!urls.length) throw new ApiError(0, NO_SERVER_MESSAGE);
+
+  return new Promise<ServerInfo>((resolve, reject) => {
+    const settled = urls.map(() => false);
+    const answers: (ServerInfo | undefined)[] = urls.map(() => undefined);
+    const controller = new AbortController();
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+
+    const finish = (outcome: ServerInfo | ApiError) => {
+      if (done) return;
+      done = true;
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
+      controller.abort();
+      if (outcome instanceof ApiError) reject(outcome);
+      else resolve(outcome);
+    };
+
+    const onSettle = (index: number, server?: ServerInfo) => {
+      if (done) return;
+      settled[index] = true;
+      if (server) answers[index] = server;
+
+      // Return as soon as an answered candidate has no more preferred addresses still pending.
+      for (let i = 0; i < urls.length; i++) {
+        if (answers[i]) {
+          finish(answers[i]!);
+          return;
+        }
+        if (!settled[i]) break;
+      }
+
+      if (settled.every(Boolean)) {
+        finish(new ApiError(0, NO_SERVER_MESSAGE));
+        return;
+      }
+
+      // Give silent preferred addresses at most 1 s once an eligible answer arrives.
+      if (graceTimer === undefined && answers.some((answer) => answer && mayCutWaitShort(answer.url))) {
+        graceTimer = setTimeout(() => {
+          const winner = answers.find((answer): answer is ServerInfo => answer !== undefined);
+          if (winner) finish(winner);
+        }, PREFERRED_GRACE_MS);
+      }
+    };
+
+    // Every address is tried at once; the preferred one wins if it answers in time.
+    urls.forEach((url, index) => {
+      request<{ ServerName: string; Version: string; Id: string }>(url, '/System/Info/Public', {
+        timeout: 8_000,
+        signal: controller.signal,
+      })
+        .then((info) => {
+          if (!info?.Id || !info.Version) throw new ApiError(0, 'Not a Jellyfin server');
+          onSettle(index, { url, name: info.ServerName, version: info.Version });
+        })
+        .catch(() => onSettle(index));
     });
-    if (!info?.Id || !info.Version) throw new ApiError(0, 'Not a Jellyfin server');
-    return { url, name: info.ServerName, version: info.Version };
   });
-  // Every address is tried at once, but the preferred one wins if several answer.
-  const results = await Promise.allSettled(attempts);
-  for (const result of results) if (result.status === 'fulfilled') return result.value;
-  throw new ApiError(0, 'No Jellyfin server answered at that address. Check the address and that you’re on the same network.');
 }
 
 interface AuthResult {

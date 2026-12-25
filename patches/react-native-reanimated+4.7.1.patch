@@ -1,0 +1,79 @@
+diff --git a/node_modules/react-native-reanimated/src/PropsRegistryGarbageCollector.ts b/node_modules/react-native-reanimated/src/PropsRegistryGarbageCollector.ts
+index 19582a9..6f6caa4 100644
+--- a/node_modules/react-native-reanimated/src/PropsRegistryGarbageCollector.ts
++++ b/node_modules/react-native-reanimated/src/PropsRegistryGarbageCollector.ts
+@@ -13,7 +13,8 @@ import type { StyleProps } from './commonTypes';
+ import type { IAnimatedComponentInternal } from './createAnimatedComponent/commonTypes';
+ import { ReanimatedModule } from './ReanimatedModule';
+ 
+-const FLUSH_INTERVAL_MS = 500;
++// Above RCTTiming's 1 s sleep threshold so the JS display link can idle.
++const FLUSH_INTERVAL_MS = 2000;
+ 
+ export const PropsRegistryGarbageCollector = {
+   viewsMap: new Map<number, IAnimatedComponentInternal>(),
+diff --git a/node_modules/react-native-reanimated/src/mappers.native.ts b/node_modules/react-native-reanimated/src/mappers.native.ts
+index 740b5c3..5986b35 100644
+--- a/node_modules/react-native-reanimated/src/mappers.native.ts
++++ b/node_modules/react-native-reanimated/src/mappers.native.ts
+@@ -15,7 +15,9 @@ function createMapperRegistry() {
+   const mappers = new Map<number, Mapper>();
+   let sortedMappers: Mapper[] = [];
+ 
++  let runRequested = false;
+   let processingMappers = false;
++  const schedulingFunction = globalThis.requestAnimationFrameFinalizer;
+ 
+   function updateMappersOrder() {
+     // sort mappers topologically
+@@ -78,6 +80,9 @@ function createMapperRegistry() {
+   let mapperRunFinalizers: (() => void)[] = [];
+   global.__requestMapperRunFinalizer = (finalizer: () => void) => {
+     mapperRunFinalizers.push(finalizer);
++    if (!processingMappers) {
++      maybeRequestMapperRun();
++    }
+   };
+ 
+   let isAnyMapperDirty = false;
+@@ -110,16 +115,24 @@ function createMapperRegistry() {
+     }
+   }
+ 
+-  const schedulingFunction = globalThis.requestAnimationFrameFinalizer;
++  function maybeRequestMapperRun() {
++    if (runRequested) {
++      return;
++    }
++    runRequested = true;
++    try {
++      schedulingFunction(scheduledMapperRun);
++    } catch (error) {
++      runRequested = false;
++      throw error;
++    }
++  }
+ 
+   function scheduledMapperRun() {
++    runRequested = false;
+     mapperRun();
+-    // We always run mappers on native.
+-    schedulingFunction(scheduledMapperRun);
+   }
+ 
+-  schedulingFunction(scheduledMapperRun);
+-
+   global.__mapperRun = mapperRun;
+ 
+   function extractInputs(
+@@ -168,8 +181,10 @@ function createMapperRegistry() {
+         sv.addListener(mapper.id, () => {
+           mapper.dirty = true;
+           isAnyMapperDirty = true;
++          maybeRequestMapperRun();
+         });
+       }
++      maybeRequestMapperRun();
+     },
+     stop: (mapperID: number) => {
+       const mapper = mappers.get(mapperID);

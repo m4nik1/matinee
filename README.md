@@ -38,8 +38,13 @@ re-encoding. Other codecs are converted. If a stream fails, the app asks once fo
 - Audio is chosen on the title's page, because a repackaged stream carries one audio track.
 - Streaming quality is set in Settings.
 
-`patches/` fixes a bug in `react-native-video` 7.0.0-rc.0, which broke stream addresses containing a `?`.
-`npm install` applies it. Check whether it's still needed when you update that package.
+`patches/` holds three small package fixes, applied automatically by `npm install`:
+
+- `react-native-video` 7.0.0-rc.0: fixes stream addresses containing a `?`.
+- `react-native-worklets` 0.13.3: requests native animation frames only while work is queued, instead of spinning at 60 Hz while idle.
+- `react-native-reanimated` 4.7.1: schedules native mapper runs on demand instead of every frame, and raises the settled-props cleanup interval from 500 ms to 2000 ms so React Native's timer display link can sleep.
+
+Check whether each patch is still needed when updating its package, and drop it once the upstream release includes the fix.
 
 ## Credits
 

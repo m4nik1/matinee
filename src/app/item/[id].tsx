@@ -3,8 +3,17 @@ import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router, useLocalSearchParams } from 'expo-router';
 import { SymbolView, type SymbolViewProps } from 'expo-symbols';
-import { useState } from 'react';
-import { ActionSheetIOS, FlatList, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { memo, useCallback, useState } from 'react';
+import {
+  ActionSheetIOS,
+  FlatList,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+  useWindowDimensions,
+  type ListRenderItemInfo,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Artwork } from '@/components/Artwork';
@@ -13,12 +22,20 @@ import { Chip } from '@/components/Chip';
 import { Loading, Notice } from '@/components/Status';
 import { Text } from '@/components/Text';
 import { Ticket } from '@/components/Ticket';
+import { afterMark, optimisticMark, rollbackMark } from '@/lib/cache';
 import { duration, episodeCode, progress, seconds } from '@/lib/format';
 import { backdrop, portrait, still } from '@/lib/images';
 import { isPicture, streamsOf } from '@/lib/playback';
 import { useApi } from '@/lib/session';
 import type { Item, MediaStream } from '@/lib/types';
 import { GUTTER, colors } from '@/theme';
+
+const EMPTY_EPISODES: Item[] = [];
+const episodeKey = (episode: Item) => episode.Id;
+
+function EpisodeSeparator() {
+  return <View style={styles.episodeGap} />;
+}
 
 export default function Details() {
   const { id, season } = useLocalSearchParams<{ id: string; season?: string }>();
@@ -27,17 +44,34 @@ export default function Details() {
   const { width } = useWindowDimensions();
   const { data: item, error, refetch } = useQuery({ queryKey: [api.id, 'item', id], queryFn: () => api.item(id) });
   const [tracks, setTracks] = useState<{ audio?: number; subtitle?: number }>({});
+  const [chosenSeason, setChosenSeason] = useState<string>();
   const isSeries = item?.Type === 'Series';
+  const seriesId = isSeries ? item.Id : undefined;
   const upNext = useQuery({
     queryKey: [api.id, 'seriesNextUp', id],
     queryFn: () => api.seriesNextUp(id),
     enabled: isSeries,
   });
+  const seasons = useQuery({
+    queryKey: [api.id, 'seasons', seriesId],
+    queryFn: () => api.seasons(seriesId!),
+    enabled: isSeries,
+  });
+  const currentSeason = chosenSeason ?? season ?? upNext.data?.SeasonId ?? seasons.data?.[0]?.Id;
+  const episodes = useQuery({
+    queryKey: [api.id, 'episodes', seriesId, currentSeason],
+    queryFn: () => api.episodes(seriesId!, currentSeason!),
+    enabled: isSeries && !!currentSeason,
+  });
+  const server = api.session.serverUrl;
+  const renderEpisode = useCallback(
+    ({ item: episode }: ListRenderItemInfo<Item>) => <Episode item={episode} server={server} />,
+    [server],
+  );
 
   if (error) return <Notice title="Can’t open this title" message={error.message} action="Try again" onAction={() => refetch()} />;
   if (!item) return <Loading />;
 
-  const server = api.session.serverUrl;
   const playable = isSeries ? upNext.data : item;
   const facts = [
     item.ProductionYear,
@@ -47,9 +81,11 @@ export default function Details() {
   ].filter(Boolean);
   const streams = isSeries ? [] : streamsOf(item);
   const cast = item.People?.filter((person) => person.Type === 'Actor' || person.Type === 'GuestStar').slice(0, 20) ?? [];
+  const episodesFailed = isSeries && (seasons.isError || episodes.isError);
+  const episodeList = isSeries && !episodesFailed && !episodes.isPending ? (episodes.data ?? EMPTY_EPISODES) : EMPTY_EPISODES;
 
-  return (
-    <ScrollView style={{ backgroundColor: colors.navy }} contentInsetAdjustmentBehavior="never" contentContainerStyle={styles.content}>
+  const header = (
+    <View style={styles.header}>
       <View>
         <Artwork
           source={backdrop(server, item) ?? still(server, item, 1280)}
@@ -114,40 +150,82 @@ export default function Details() {
         </Text>
       ) : null}
 
-      {isSeries && <Episodes seriesId={item.Id} initialSeason={season ?? upNext.data?.SeasonId} />}
-
-      {cast.length > 0 && (
-        <View style={styles.section}>
-          <Text variant="section" style={styles.gutter}>
-            Cast
-          </Text>
-          <FlatList
-            horizontal
-            data={cast}
-            keyExtractor={(person, index) => `${person.Id}-${index}`}
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.cast}
-            renderItem={({ item: person }) => (
-              <View style={styles.person}>
-                <Artwork
-                  source={portrait(server, person.Id, person.PrimaryImageTag)}
-                  name={person.Name}
-                  style={styles.face}
-                />
-                <Text variant="strong" numberOfLines={2}>
-                  {person.Name}
-                </Text>
-                {person.Role ? (
-                  <Text variant="small" color={colors.haze} numberOfLines={2}>
-                    {person.Role}
-                  </Text>
-                ) : null}
-              </View>
-            )}
+      {isSeries &&
+        (episodesFailed ? (
+          <Notice
+            title="Can’t load the episodes"
+            message={(seasons.error ?? episodes.error)!.message}
+            action="Try again"
+            onAction={() => {
+              void seasons.refetch();
+              void episodes.refetch();
+            }}
           />
-        </View>
-      )}
-    </ScrollView>
+        ) : (
+          <View style={[styles.section, episodeList.length > 0 && styles.episodesHeader]}>
+            {seasons.data?.length === 1 ? (
+              <Text variant="section" style={styles.gutter}>
+                {seasons.data[0].Name}
+              </Text>
+            ) : (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.seasons}>
+                {seasons.data?.map((s) => (
+                  <Chip key={s.Id} label={s.Name} selected={s.Id === currentSeason} onPress={() => setChosenSeason(s.Id)} />
+                ))}
+              </ScrollView>
+            )}
+            {episodes.isPending && <Loading />}
+          </View>
+        ))}
+    </View>
+  );
+
+  const footer =
+    cast.length > 0 ? (
+      <View style={[styles.section, styles.castSection]}>
+        <Text variant="section" style={styles.gutter}>
+          Cast
+        </Text>
+        <FlatList
+          horizontal
+          data={cast}
+          keyExtractor={(person, index) => `${person.Id}-${index}`}
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.cast}
+          renderItem={({ item: person }) => (
+            <View style={styles.person}>
+              <Artwork
+                source={portrait(server, person.Id, person.PrimaryImageTag)}
+                name={person.Name}
+                style={styles.face}
+              />
+              <Text variant="strong" numberOfLines={2}>
+                {person.Name}
+              </Text>
+              {person.Role ? (
+                <Text variant="small" color={colors.haze} numberOfLines={2}>
+                  {person.Role}
+                </Text>
+              ) : null}
+            </View>
+          )}
+        />
+      </View>
+    ) : undefined;
+
+  return (
+    <FlatList
+      data={episodeList}
+      keyExtractor={episodeKey}
+      renderItem={renderEpisode}
+      ItemSeparatorComponent={EpisodeSeparator}
+      ListHeaderComponent={header}
+      ListFooterComponent={footer}
+      windowSize={5}
+      style={{ backgroundColor: colors.navy }}
+      contentInsetAdjustmentBehavior="never"
+      contentContainerStyle={styles.content}
+    />
   );
 }
 
@@ -201,16 +279,12 @@ function Marks({ item }: { item: Item }) {
   const change = useMutation({
     mutationFn: ({ mark, on }: { mark: 'Played' | 'IsFavorite'; on: boolean }) =>
       mark === 'Played' ? api.setPlayed(item.Id, on) : api.setFavorite(item.Id, on),
-    onMutate: ({ mark, on }) => {
+    onMutate: async ({ mark, on }) => {
       void Haptics.selectionAsync();
-      const before = client.getQueryData<Item>([api.id, 'item', item.Id]);
-      client.setQueryData<Item>([api.id, 'item', item.Id], (old) =>
-        old?.UserData ? { ...old, UserData: { ...old.UserData, [mark]: on } } : old,
-      );
-      return before;
+      return optimisticMark(client, api.id, item, mark, on);
     },
-    onError: (_error, _change, before) => client.setQueryData([api.id, 'item', item.Id], before),
-    onSettled: () => client.invalidateQueries(),
+    onError: (_error, { mark }, snapshots) => void rollbackMark(client, api, snapshots, item, mark),
+    onSuccess: (_data, { mark }) => void afterMark(client, api, item, mark),
   });
   const played = item.UserData?.Played ?? false;
   const favorite = item.UserData?.IsFavorite ?? false;
@@ -244,51 +318,7 @@ function Mark({ label, icon, on, onPress }: MarkProps) {
   );
 }
 
-function Episodes({ seriesId, initialSeason }: { seriesId: string; initialSeason?: string }) {
-  const api = useApi();
-  const [chosen, setChosen] = useState<string>();
-  const seasons = useQuery({ queryKey: [api.id, 'seasons', seriesId], queryFn: () => api.seasons(seriesId) });
-  const current = chosen ?? initialSeason ?? seasons.data?.[0]?.Id;
-  const episodes = useQuery({
-    queryKey: [api.id, 'episodes', seriesId, current],
-    queryFn: () => api.episodes(seriesId, current!),
-    enabled: !!current,
-  });
-
-  if (seasons.isError || episodes.isError) {
-    return (
-      <Notice
-        title="Can’t load the episodes"
-        message={(seasons.error ?? episodes.error)!.message}
-        action="Try again"
-        onAction={() => {
-          void seasons.refetch();
-          void episodes.refetch();
-        }}
-      />
-    );
-  }
-
-  return (
-    <View style={styles.section}>
-      {seasons.data?.length === 1 ? (
-        <Text variant="section" style={styles.gutter}>
-          {seasons.data[0].Name}
-        </Text>
-      ) : (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.seasons}>
-          {seasons.data?.map((season) => (
-            <Chip key={season.Id} label={season.Name} selected={season.Id === current} onPress={() => setChosen(season.Id)} />
-          ))}
-        </ScrollView>
-      )}
-      {episodes.isPending ? <Loading /> : episodes.data.map((episode) => <Episode key={episode.Id} item={episode} />)}
-    </View>
-  );
-}
-
-function Episode({ item }: { item: Item }) {
-  const api = useApi();
+const Episode = memo(function Episode({ item, server }: { item: Item; server: string }) {
   return (
     <Pressable
       testID={`episode-${item.IndexNumber}`}
@@ -299,7 +329,7 @@ function Episode({ item }: { item: Item }) {
       onLongPress={() => router.push({ pathname: '/item/[id]', params: { id: item.Id } })}
       style={({ pressed }) => [styles.episode, pressed && { opacity: 0.7 }]}>
       <View style={styles.episodeArt}>
-        <Artwork source={still(api.session.serverUrl, item, 400)} name="" style={styles.episodeStill} />
+        <Artwork source={still(server, item, 400)} name="" style={styles.episodeStill} />
         <ProgressLine value={progress(item)} />
       </View>
       <View style={styles.episodeText}>
@@ -321,10 +351,11 @@ function Episode({ item }: { item: Item }) {
       </View>
     </Pressable>
   );
-}
+});
 
 const styles = StyleSheet.create({
-  content: { paddingBottom: 60, gap: 20 },
+  content: { paddingBottom: 60 },
+  header: { gap: 20 },
   fade: { position: 'absolute', left: 0, right: 0, bottom: -1 },
   block: { paddingHorizontal: GUTTER, gap: 10 },
   gutter: { paddingHorizontal: GUTTER },
@@ -336,6 +367,9 @@ const styles = StyleSheet.create({
   marks: { flexDirection: 'row', gap: 10 },
   mark: { flex: 1, backgroundColor: colors.dusk, minHeight: 48, borderRadius: 9, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   section: { gap: 14, paddingTop: 8 },
+  episodesHeader: { paddingBottom: 14 },
+  episodeGap: { height: 14 },
+  castSection: { marginTop: 20 },
   seasons: { paddingHorizontal: GUTTER, gap: 8 },
   episode: { flexDirection: 'row', gap: 14, paddingHorizontal: GUTTER },
   episodeArt: { width: 138 },
